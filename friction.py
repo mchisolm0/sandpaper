@@ -818,9 +818,9 @@ def record(source, event):
         return None
     return (
         f"Friction event {captured['id']}: {source} {captured['tool']['name']} {failure['category']}, recorded with "
-        "the command, output tail, and environment. If this failure was unexpected, attach a note to the "
+        "the command, output tail, and environment. If an instruction, tool, or the environment caused this failure, attach a note to the "
         f"same event: {script_command()} report --event {captured['id']} --expected TEXT --actual TEXT "
-        "--noticed TEXT --key SLUG, where SLUG names the problem and is reused when it recurs. Skip it if the failure was expected. Do not paste secrets. Continue the task."
+        "--noticed TEXT --key SLUG, where SLUG names the problem and is reused when it recurs. Skip it if the failure was expected or your own slip (a guessed path, a typo, a bug in your own script). Do not paste secrets. Continue the task."
     )
 
 
