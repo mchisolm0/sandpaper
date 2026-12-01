@@ -496,14 +496,13 @@ def track_turn(source, event):
             continue
         if kind:
             what = f"`{scrub(kind)}` has run {REPEAT_LIMIT} times this turn"
-            why = "you are retrying or polling because something is not working"
+            why = "an instruction, tool, or the environment has you retrying or polling"
         else:
             what = f"this turn has run {(now - started) // 60_000} minutes"
-            why = "something slowed you down"
+            why = "an instruction, tool, or the environment slowed you down"
         reminders.append(
-            f"Friction event {captured['id']}: {what}, recorded with the latest command and environment. If {why}, "
-            f"attach a note: {script_command()} report --event {captured['id']} --expected TEXT --actual TEXT "
-            "--noticed TEXT --key SLUG, where SLUG names the problem and is reused when it recurs. Skip it if this was expected. Do not paste secrets. Continue the task."
+            f"Friction event {captured['id']}: {what}, recorded with the latest command and environment. "
+            + ask(captured["id"], why)
         )
     return "\n".join(reminders) or None
 
@@ -809,6 +808,17 @@ def script_command():
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))}"
 
 
+def ask(event_id, cause):
+    """The reminder's request: report the event, or decline it with a reason so a repeat still surfaces."""
+    return (
+        f"If {cause}, attach a note: {script_command()} report --event {event_id} --expected TEXT --actual TEXT "
+        f"--noticed TEXT --key SLUG. Otherwise decline it: {script_command()} decline --event {event_id} "
+        "--key SLUG --reason TEXT. Your own slip (a guessed path, a typo, a bug in a throwaway script) is a decline. "
+        "SLUG names the problem and is reused when it recurs; repeated declines of one SLUG surface for triage. "
+        "Skip both only when nothing went wrong. Do not paste secrets. Continue the task."
+    )
+
+
 def record(source, event):
     failure = observe(source, event)
     if failure is None:
@@ -818,10 +828,27 @@ def record(source, event):
         return None
     return (
         f"Friction event {captured['id']}: {source} {captured['tool']['name']} {failure['category']}, recorded with "
-        "the command, output tail, and environment. If this failure was unexpected, attach a note to the "
-        f"same event: {script_command()} report --event {captured['id']} --expected TEXT --actual TEXT "
-        "--noticed TEXT --key SLUG, where SLUG names the problem and is reused when it recurs. Skip it if the failure was expected. Do not paste secrets. Continue the task."
+        "the command, output tail, and environment. "
+        + ask(captured["id"], "an instruction, tool, or the environment caused this failure")
     )
+
+
+def decline(event_id, key, reason):
+    """Record that an agent judged an event not worth reporting, and why.
+
+    The key groups declines, so a consumer such as an issue sync can surface a
+    problem once agents keep declining it.
+    """
+    if not reason or not reason.strip():
+        raise ValueError("reason must be nonempty")
+    if not key or not KEY_PATTERN.fullmatch(key):
+        raise ValueError("key must be a lowercase slug, like gh-auth-expired")
+    [reason] = clip_fields([(reason, INPUT_LIMIT, False)])
+    write([{
+        "schema": SCHEMA, "kind": "decline", "event": event_id,
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "key": key, "reason": reason,
+    }], event_id=event_id)
 
 
 def report(expected, actual, noticed=None, event_id=None, key=None):
@@ -945,14 +972,22 @@ def command_line():
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["report", "install", "check", "uninstall"])
+    parser.add_argument("action", choices=["report", "decline", "install", "check", "uninstall"])
     parser.add_argument("agent", nargs="?", choices=["claude", "codex", "opencode", "all"])
     parser.add_argument("--event", help="event id from a friction reminder; omit to capture a new event")
     parser.add_argument("--expected")
     parser.add_argument("--actual")
     parser.add_argument("--noticed")
     parser.add_argument("--key", help="lowercase slug naming the problem, reused each time it recurs")
+    parser.add_argument("--reason", help="why a declined event is not worth reporting")
     args = parser.parse_args(sys.argv[1:])
+    if args.action == "decline":
+        if not args.event:
+            parser.error("decline requires --event")
+        os.umask(0o077)
+        decline(args.event, args.key, args.reason)
+        print(f"Friction event {args.event} declined: {output_dir() / 'events.jsonl'}")
+        return
     if args.action == "report":
         os.umask(0o077)
         event_id = report(args.expected or "", args.actual or "", args.noticed, args.event, args.key)
@@ -974,7 +1009,7 @@ def command_line():
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in {"report", "install", "check", "uninstall"}:
+    if len(sys.argv) > 1 and sys.argv[1] in {"report", "decline", "install", "check", "uninstall"}:
         return command_line()
     source = sys.argv[1] if len(sys.argv) == 2 else ""
     if source not in {"claude", "codex", "codex-shell", "opencode"}:
@@ -1003,7 +1038,7 @@ def run():
     try:
         main()
     except ValueError as error:
-        if len(sys.argv) > 1 and sys.argv[1] == "report":
+        if len(sys.argv) > 1 and sys.argv[1] in {"report", "decline"}:
             # Manual report errors are argument problems the caller can fix, e.g. an unknown event id.
             print(f"friction: {error}", file=sys.stderr)
             sys.exit(2)
