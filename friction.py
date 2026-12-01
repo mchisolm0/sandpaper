@@ -1046,7 +1046,10 @@ def run():
         sys.exit(1)
     except Exception:
         # Fail open: never block the tool call, and never print payloads or exceptions that may hold credentials.
-        print("FRICTION: automatic recording failed. Run friction.py report manually.", file=sys.stderr)
+        if len(sys.argv) > 1 and sys.argv[1] == "decline":
+            print("FRICTION: decline failed. Retry friction.py decline with the same arguments.", file=sys.stderr)
+        else:
+            print("FRICTION: automatic recording failed. Run friction.py report manually.", file=sys.stderr)
         sys.exit(1)
 
 

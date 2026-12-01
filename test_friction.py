@@ -330,6 +330,11 @@ class HookTest(unittest.TestCase):
                      ["--event", "0000000000000000", "--key", "k", "--reason", "x"]):
             self.assertEqual(self.run_script("decline", *args, check=False).returncode, 2)
         self.assertEqual(len(self.records()), 2)
+        # A file where the log directory belongs makes the write fail without a usage error.
+        self.env["FRICTION_DIR"] = str(self.home / "reports/events.jsonl")
+        blocked = self.run_script("decline", "--event", captured["id"], "--key", "k", "--reason", "x", check=False)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("Retry friction.py decline", blocked.stderr)
 
     def test_search_without_match_is_low_signal(self):
         output = self.run_script("claude", event=self.claude_failure("rg", "rg -n needle src", "Exit code 1")).stdout
