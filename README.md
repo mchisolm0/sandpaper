@@ -3,7 +3,7 @@
 A local failure log for Claude Code, Codex, and OpenCode. Hooks record each
 failed tool call, and each turn that runs long or keeps repeating a command, as
 a redacted JSONL event with enough context to diagnose it, then ask the agent
-to attach a short note to that same event.
+to attach a short note to that same event, or decline it with a reason.
 
 Requires Python 3.9+. Live sessions on Linux were checked with Claude Code
 2.1.285, Codex CLI 0.159.0, and OpenCode 2.0.23. OpenCode has two plugins:
@@ -19,6 +19,8 @@ python3 friction.py install all
 python3 friction.py check all
 # Attach a note to an event from a hook reminder
 python3 friction.py report --event ID --expected 'What should have happened' --actual 'What happened' --noticed 'Likely cause' --key short-problem-slug
+# Or decline it, with a reason, when it was your own slip
+python3 friction.py decline --event ID --key short-problem-slug --reason 'Why it is not worth reporting'
 # Or capture a new event when no hook fired, e.g. a misleading instruction
 python3 friction.py report --expected '...' --actual '...'
 python3 friction.py uninstall all
@@ -78,6 +80,15 @@ A `note` links to its event by id:
 naming the problem, reused each time it recurs, so tools that read the log can
 group notes about one problem (for example into one issue per key).
 
+A `decline` records that the agent judged an event not worth a report, and why.
+Its `key` is required, so a tool that reads the log can still surface a problem
+agents keep declining:
+
+```json
+{"schema": 1, "kind": "decline", "event": "187b14e0c6adf944", "ts": "...",
+ "key": "guessed-path", "reason": "I guessed the file name"}
+```
+
 Group by `id`/`event` to join them, e.g.
 `jq -s 'group_by(.id // .event)' events.jsonl`.
 
@@ -86,7 +97,7 @@ Group by `id`/`event` to join them, e.g.
 Slow work that succeeds never fails a tool call, so every hooked call also
 counts toward its turn. The first call after a turn passes 15 minutes, and the
 5th call in a turn that runs one command kind, each record an event and remind the
-agent to add a note or skip it if the slowness was expected. Each fires once
+agent to add a note, decline the event, or skip it if nothing went wrong. Each fires once
 per turn, per kind for repeats.
 
 A kind is the program plus a lowercase subcommand (`pnpm test`, `gh run`,

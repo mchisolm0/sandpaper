@@ -316,6 +316,26 @@ class HookTest(unittest.TestCase):
         rejected = self.run_script("report", "--expected", "x", "--actual", "y", "--key", "Not A Slug", check=False)
         self.assertEqual((rejected.returncode, len(self.records())), (2, 3))
 
+    def test_decline_keeps_the_reason_under_a_key(self):
+        event = self.claude_failure("call", "cat missing.txt", "Exit code 1\ncat: missing.txt: No such file")
+        output = self.run_script("claude", event=event).stdout
+        [captured] = self.records()
+        self.assertIn(f"decline --event {captured['id']}", output)
+        self.run_script("decline", "--event", captured["id"], "--key", "guessed-path", "--reason", "I guessed the path")
+        [_, declined] = self.records()
+        self.assertEqual((declined["kind"], declined["event"], declined["key"], declined["reason"]),
+                         ("decline", captured["id"], "guessed-path", "I guessed the path"))
+        for args in (["--event", captured["id"], "--key", "guessed-path"],
+                     ["--event", captured["id"], "--reason", "x"],
+                     ["--event", "0000000000000000", "--key", "k", "--reason", "x"]):
+            self.assertEqual(self.run_script("decline", *args, check=False).returncode, 2)
+        self.assertEqual(len(self.records()), 2)
+        # A file where the log directory belongs makes the write fail without a usage error.
+        self.env["FRICTION_DIR"] = str(self.home / "reports/events.jsonl")
+        blocked = self.run_script("decline", "--event", captured["id"], "--key", "k", "--reason", "x", check=False)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("Retry friction.py decline", blocked.stderr)
+
     def test_search_without_match_is_low_signal(self):
         output = self.run_script("claude", event=self.claude_failure("rg", "rg -n needle src", "Exit code 1")).stdout
         self.run_script("claude", event=self.claude_failure("cd", "cd missing && rg needle", "Exit code 1\ncd: no such directory"))
