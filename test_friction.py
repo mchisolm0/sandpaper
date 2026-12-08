@@ -158,7 +158,34 @@ class ClassificationTest(unittest.TestCase):
             ("sudo -u root pnpm test && env -u TOKEN pnpm build", {"pnpm test", "pnpm build"}),
             ("git status\ngit push", {"git push"}),
             ("pnpm test \\\n  --watch=false", {"pnpm test"}),
-            ("python3 - <<'PY'\nimport json\nPY", {"python3"}),
+            ("python3 - <<'PY'\nimport json\nPY", set()),
+            ("python3 <<'PY'\nimport json\nPY", set()),
+            ("python3 <<'PY' > /dev/null\nimport json\nPY", set()),
+            ("python3 <<'PY' 2>/dev/null\nimport json\nPY", set()),
+            ("python3 <<'PY' &>/dev/null\nimport json\nPY", set()),
+            ("python3 <<'PY'\n\nprint(1)\nPY", set()),
+            ("python3 <<'PY' # inline script\nprint(1)\nPY", set()),
+            ("node <<'JS'\nconsole.log(1)\nJS", set()),
+            ("python3 scripts/check.py <<'EOF'\nhello\nEOF", {"python3"}),
+            ("python3 <<'PY' test_friction.py\nhello\nPY", {"python3"}),
+            ("python3 -c 'print(1)' && python3 -W ignore -c 'print(1)' && python3 -Ic 'print(1)'", set()),
+            ("python3 -- - && node -- -", set()),
+            ("node -e 'console.log(1)' && node -p 'process.version' && node -pe '1+1' && node --eval='console.log(1)'", set()),
+            ("node --input-type module -e 'console.log(1)'", set()),
+            ("python3 -m pytest -c pytest.ini tests/", {"python3 pytest"}),
+            ("python3 -munittest -c", {"python3"}),
+            ("python3 -Imunittest -c -h", {"python3"}),
+            ("python3 scripts/check.py -c foo", {"python3"}),
+            (". ./env.sh", set()),
+            ("mkdir -p /tmp/a && cp a b && rm -f b", set()),
+            ("export FOO=1; break", set()),
+            ("xargs -n 1 pnpm test", {"xargs"}),
+            ("agent-device press @e1 && agent-device snapshot", set()),
+            ("agent-device-mini --serial 25061JEGR08933 press @e1", set()),
+            ("$AD --udid 00008101 snapshot && ${AD} screenshot --out /tmp/a.png", set()),
+            ("$DOCKER logs worker", {"$DOCKER logs"}),
+            ("xcrun simctl list devices && xcrun simctl io booted screenshot a.png", set()),
+            ("xcrun simctl install booted App.app", {"xcrun simctl"}),
             ("if command -v pnpm; then pnpm test; fi", {"pnpm test"}),
             ("for f in a b; do pnpm test $f; done", {"pnpm test"}),
         ):
@@ -196,16 +223,17 @@ class HookTest(unittest.TestCase):
     def test_repeated_command_is_flagged_once_per_turn(self):
         prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "session", "prompt": "fix it"}
         self.run_script("claude", event=prompt)
-        outputs = [self.run_script("claude", event=self.claude_call(f"rg{i}", "rg needle")).stdout for i in range(6)]
-        outputs += [self.run_script("claude", event=self.claude_call(f"t{i}", "pnpm test")).stdout for i in range(6)]
-        self.assertEqual([bool(output) for output in outputs], [False] * 10 + [True, False])
+        limit = friction.REPEAT_LIMIT
+        outputs = [self.run_script("claude", event=self.claude_call(f"rg{i}", "rg needle")).stdout for i in range(limit + 1)]
+        outputs += [self.run_script("claude", event=self.claude_call(f"t{i}", "pnpm test")).stdout for i in range(limit + 1)]
+        self.assertEqual([bool(output) for output in outputs], [False] * (2 * limit) + [True, False])
         [captured] = self.records()
         self.assertEqual((captured["category"], captured["tool"]["input"]), ("repeated-command", "pnpm test"))
-        self.assertEqual((captured["turn"]["calls"], captured["turn"]["repeats"]), (11, {"pnpm test": 5}))
-        self.assertIn(f"--event {captured['id']}", json.loads(outputs[10])["hookSpecificOutput"]["additionalContext"])
-        # A new prompt starts a new turn, so four more runs stay under the limit.
+        self.assertEqual((captured["turn"]["calls"], captured["turn"]["repeats"]), (2 * limit + 1, {"pnpm test": limit}))
+        self.assertIn(f"--event {captured['id']}", json.loads(outputs[2 * limit])["hookSpecificOutput"]["additionalContext"])
+        # A new prompt starts a new turn, so runs under the limit stay quiet.
         self.run_script("claude", event=prompt)
-        for i in range(4):
+        for i in range(limit - 1):
             self.run_script("claude", event=self.claude_call(f"next{i}", "pnpm test"))
         self.assertEqual(len(self.records()), 1)
 
