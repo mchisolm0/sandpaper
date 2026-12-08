@@ -96,13 +96,15 @@ Group by `id`/`event` to join them, e.g.
 
 Slow work that succeeds never fails a tool call, so every hooked call also
 counts toward its turn. The first call after a turn passes 15 minutes, and the
-5th call in a turn that runs one command kind, each record an event and remind the
+8th call in a turn that runs one command kind, each record an event and remind the
 agent to add a note, decline the event, or skip it if nothing went wrong. Each fires once
 per turn, per kind for repeats.
 
 A kind is the program plus a lowercase subcommand (`pnpm test`, `gh run`,
-`sleep`) for each command in a shell string. Exploration and editing commands
-such as `rg`, `cat`, `ls`, `sed`, `jq`, and `git status`/`log`/`diff` are not
+`sleep`) for each command in a shell string. Routine exploration, file-prep,
+shell-builtin, inline `python`/`node` snippet, and interactive device-driving
+commands such as `rg`, `cat`, `ls`, `sed`, `jq`, `mkdir`, `cp`, `rm`, `export`,
+`git status`/`log`/`diff`, `xcrun simctl`, and `agent-device` actions are not
 counted, since normal work repeats them all the time. Only shell calls count toward repeats.
 
 A turn starts at `UserPromptSubmit` for Claude Code, at a new `turn_id` for

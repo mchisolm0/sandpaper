@@ -2,6 +2,7 @@
 """Record agent tool failures and slow turns as redacted JSONL events that agents can annotate by event id."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -27,16 +28,43 @@ SHELL_TOOLS = {"bash", "powershell", "exec_command", "shell", "shell_command"}
 EXPECTED_EXIT_1 = {"rg", "grep", "egrep", "fgrep", "diff", "cmp", "test", "["}
 # A turn that succeeds slowly is friction too: flag it once it runs this long or repeats one command this often.
 SLOW_TURN_MS = 15 * 60 * 1000
-REPEAT_LIMIT = 5
+REPEAT_LIMIT = 8
 # Note keys name a problem across reports, so they stay plain slugs that work as titles.
 KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
-# Commands agents run many times while exploring or editing, so repeating them is not a signal.
+# Commands agents run many times while exploring, editing, or scripting, so repeating them is not a signal.
 EXPLORE_COMMANDS = {"rg", "grep", "egrep", "fgrep", "cat", "ls", "sed", "head", "tail", "find", "fd", "wc", "echo",
                     "printf", "pwd", "cd", "test", "[", "diff", "cmp", "jq", "awk", "sort", "uniq", "cut", "tr",
-                    "file", "stat", "which", "command", "type", "tree", "true", "nl"}
+                    "file", "stat", "which", "command", "type", "tree", "true", "nl",
+                    "mkdir", "cp", "mv", "rm", "touch", "ln", "chmod", "mktemp", "basename", "dirname", "realpath",
+                    "tee", "date", "seq", "uname", "hostname",
+                    "export", "unset", "local", "readonly", "break", "continue", "return", "shift", "set", "source",
+                    ".", ":"}
 EXPLORE_GIT = {"status", "log", "diff", "show", "branch", "rev-parse", "ls-files", "blame", "grep"}
+# Interactive UI-driving actions step through screens many times in a normal verification pass.
+EXPLORE_DEVICE_ACTIONS = {"press", "tap", "click", "swipe", "scroll", "type", "fill", "snapshot", "screenshot",
+                          "wait", "open", "close", "back", "home", "keyboard", "orientation", "find", "get",
+                          "sync", "logs", "gesture", "alert", "wake"}
+EXPLORE_SIMCTL_ACTIONS = {"list", "io", "openurl", "ui", "status_bar", "get_app_container", "getenv"}
+EXPLORE_SUBCOMMANDS = {
+    "git": EXPLORE_GIT,
+    "agent-device": EXPLORE_DEVICE_ACTIONS,
+    "agent-device-mini": EXPLORE_DEVICE_ACTIONS,
+    "agent-device-macbook": EXPLORE_DEVICE_ACTIONS,
+}
+DEVICE_WRAPPER_VARS = {"$AD", "${AD}", "$AGENT_DEVICE", "${AGENT_DEVICE}"}
+INLINE_SCRIPT_FLAGS = {
+    "python": {"-c", "-"},
+    "python3": {"-c", "-"},
+    "node": {"-e", "-p", "-pe", "-ep", "--eval", "--print", "-"},
+}
+INLINE_VALUE_FLAGS = {
+    "python": {"-W", "-X", "--check-hash-based-pycs"},
+    "python3": {"-W", "-X", "--check-hash-based-pycs"},
+    "node": {"-r", "--require", "--import", "--loader", "--input-type", "--env-file", "-C", "--conditions"},
+}
 # Global options whose value is the next argument, so it is not mistaken for a subcommand.
-VALUE_OPTIONS = {"-C", "-c", "-R", "--repo", "--filter", "-F", "--dir", "--prefix", "--cwd"}
+VALUE_OPTIONS = {"-C", "-c", "-R", "--repo", "--filter", "-F", "--dir", "--prefix", "--cwd",
+                 "--serial", "--udid", "--device", "--session", "--platform", "--out"}
 # Options of env, sudo, timeout, and nice that take the next argument as their value.
 WRAPPER_VALUE_OPTIONS = {"-u", "-g", "-C", "-D", "-s", "-k", "-n", "--user", "--group", "--unset", "--chdir",
                          "--signal", "--kill-after", "--adjustment"}
@@ -346,10 +374,22 @@ def response_text(response):
     return json.dumps(response, ensure_ascii=False) if response else None
 
 
+class _KeepCommentNewline(io.StringIO):
+    """Consume `#` comment text in shlex.readline() while leaving the trailing newline for the lexer."""
+
+    def readline(self, size=-1):
+        line = super().readline(size)
+        if line.endswith("\n"):
+            self.seek(self.tell() - 1)
+            return line[:-1]
+        return line
+
+
 def shell_tokens(command):
     try:
         # Newlines separate commands like `;`, so they are punctuation, after joining `\` line continuations.
-        lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars="();<>|&\n")
+        lexer = shlex.shlex(_KeepCommentNewline(command.replace("\\\n", " ")), posix=True,
+                            punctuation_chars="();<>|&\n")
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         return list(lexer)
@@ -364,10 +404,21 @@ def simple_commands(command):
     if tokens is None:
         return None
     commands, current, wrapped, skip = [], None, False, False
+    heredoc, skip_delim = False, False
     for token in tokens:
-        # A heredoc body is data, not commands; anything after it is rare enough to ignore.
-        if token == "<<":
+        # A heredoc body starts after the newline; keep parsing any arguments on the command line itself.
+        if heredoc and "\n" in token:
             break
+        if skip_delim:
+            if token == "-":
+                continue
+            skip_delim = False
+            continue
+        if token == "<<":
+            if current is not None:
+                current.append("<<")
+            heredoc, skip_delim = True, True
+            continue
         if re.fullmatch(r"[|&;\n]+", token):
             current, wrapped, skip = None, False, False
         elif current is not None:
@@ -394,17 +445,81 @@ def command_names(command):
     return None if commands is None else [Path(argv[0]).name for argv in commands]
 
 
+def is_inline_script(name, argv):
+    """True for one-off inline python/node snippets (`-c`, `-e`, `-p`, or stdin `-`), checked before script/module args."""
+    flags = INLINE_SCRIPT_FLAGS.get(name)
+    if not flags:
+        return False
+    value_flags = INLINE_VALUE_FLAGS.get(name, ())
+    is_python = name in {"python", "python3"}
+    skip_next = False
+    after_double_dash = False
+    has_heredoc = False
+    args = argv[1:]
+    for idx, arg in enumerate(args):
+        if arg == "<<":
+            has_heredoc = True
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        if re.fullmatch(r"&?[<>]+&?", arg):
+            skip_next = True
+            continue
+        if arg.isdigit() and idx + 1 < len(args) and re.fullmatch(r"&?[<>]+&?", args[idx + 1]):
+            continue
+        if after_double_dash:
+            return arg == "-"
+        if arg == "--":
+            after_double_dash = True
+            continue
+        if arg in flags or any(arg.startswith(f"{flag}=") for flag in flags if flag.startswith("--")):
+            return True
+        if arg in value_flags:
+            skip_next = True
+            continue
+        if is_python and arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            # Python allows bundled short options like `-Ic 'print(1)'`, `-Imunittest`, or `-Wignore`.
+            for index, letter in enumerate(arg[1:]):
+                if letter == "c":
+                    return True
+                if letter == "m":
+                    return False
+                if letter in {"W", "X"}:
+                    if index == len(arg) - 2:
+                        skip_next = True
+                    break
+            continue
+        if not arg.startswith("-"):
+            return False
+    return has_heredoc
+
+
 def command_kinds(command):
     """Program plus subcommand (`pnpm test`, `gh run`) of each non-exploration command in a shell string."""
     kinds = set()
     for argv in simple_commands(command) or []:
-        name = Path(argv[0]).name
+        raw = argv[0]
+        if raw in EXPLORE_COMMANDS:
+            continue
+        name = Path(raw).name
+        if not name or name in EXPLORE_COMMANDS:
+            continue
         # The subcommand is the first positional argument, past options like `git -C repo` or `pnpm --filter web`.
         positional = [arg for previous, arg in zip(argv, argv[1:])
-                      if not arg.startswith("-") and previous not in VALUE_OPTIONS]
+                      if arg != "<<" and not arg.startswith("-") and previous not in VALUE_OPTIONS]
         sub = positional[0] if positional and re.fullmatch(r"[a-z][\w:-]*", positional[0]) else None
-        if name not in EXPLORE_COMMANDS and not (name == "git" and sub in EXPLORE_GIT):
-            kinds.add(f"{name} {sub}" if sub else name)
+        if sub and sub in EXPLORE_SUBCOMMANDS.get(name, ()):
+            continue
+        if name == "xcrun" and sub == "simctl":
+            simctl_sub = positional[1] if len(positional) > 1 and re.fullmatch(r"[a-z][\w:-]*", positional[1]) else None
+            if simctl_sub in EXPLORE_SIMCTL_ACTIONS:
+                continue
+        if raw in DEVICE_WRAPPER_VARS and sub in EXPLORE_DEVICE_ACTIONS:
+            continue
+        if is_inline_script(name, argv):
+            continue
+        kinds.add(f"{name} {sub}" if sub else name)
     return kinds
 
 
